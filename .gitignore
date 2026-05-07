@@ -1,0 +1,22 @@
+# === Archivos del Sistema ===
+.DS_Store          # Archivos temporales de macOS
+Thumbs.db          # Archivos temporales de Windows
+
+# === Entornos Virtuales y Dependencias ===
+.venv/             # Carpeta del entorno virtual
+env/
+bin/
+obj/
+
+# === Python y Caché ===
+__pycache__/       # Archivos compilados que ya conoces
+*.pyc              # Cualquier archivo .pyc individual
+*.pyo              # Archivos optimizados de Python
+
+# === Distribución y Build ===
+dist/
+build/
+*.egg-info/
+
+# === Variables de Entorno (SEGURIDAD) ===
+.env               # ¡Fundamental! Aquí suelen ir tus API keys y contraseñas

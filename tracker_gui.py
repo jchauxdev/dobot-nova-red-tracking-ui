@@ -10,6 +10,7 @@ import math
 import threading
 import time
 import queue
+import socket
 
 import cv2
 import numpy as np
@@ -29,9 +30,10 @@ MM_PER_PIXEL_X   =   0.5
 MM_PER_PIXEL_Y   =  -0.5
 
 # ─── TRACKING ────────────────────────────────────────────────────────────────
-DEAD_ZONE_PX     = 15
-MIN_CMD_INTERVAL = 0.25
-ROBOT_SPEED_V    = 80
+DEAD_ZONE_PX     = 15      # error mínimo en px desde el centro para mover el robot
+MIN_CMD_INTERVAL = 0.70    # segundos entre comandos (>= tiempo de ejecución del MovJ)
+TRACKING_GAIN    = 1.0     # fracción del error a corregir por paso (0.1=suave, 1.0=agresivo)
+MAX_DELTA_MM     = 40.0    # máximo desplazamiento por comando (mm) — seguridad
 
 # ─── DETECCION ROJO (HSV) ────────────────────────────────────────────────────
 RED_L1 = np.array([  0, 100,  80])
@@ -569,49 +571,60 @@ class TrackerApp(ctk.CTk):
         cv2.line(out, (cx0, cy0 - 28), (cx0, cy0 + 28), (140, 140, 140), 2)
 
         if centroid:
-            cx, cy  = centroid
-            robot_x = ROBOT_ORIGIN_X + (cx - w / 2) * MM_PER_PIXEL_X
-            robot_y = ROBOT_ORIGIN_Y + (cy - h / 2) * MM_PER_PIXEL_Y
+            cx, cy = centroid
+
+            # Error en píxeles desde el centro de la imagen
+            err_x = cx - cx0   # positivo = pieza a la derecha del centro
+            err_y = cy - cy0   # positivo = pieza abajo del centro
 
             # Cruz sobre el objeto rojo
             arm = 24
             cv2.line(out, (cx - arm, cy), (cx + arm, cy), (0, 30, 230), 3)
             cv2.line(out, (cx, cy - arm), (cx, cy + arm), (0, 30, 230), 3)
             cv2.circle(out, (cx, cy), 36, (0, 80, 230), 2)
+            # Línea desde el centro de imagen hasta el centroide
             cv2.line(out, (cx0, cy0), (cx, cy), (0, 200, 255), 1, cv2.LINE_AA)
 
-            tag = f"X={robot_x:.0f}  Y={robot_y:.0f} mm"
+            # Etiqueta con el error en píxeles
+            tag = f"err X={err_x:+d}px  Y={err_y:+d}px"
             cv2.putText(out, tag, (cx + 20, cy - 20),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 240, 240), 2, cv2.LINE_AA)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 240, 240), 2, cv2.LINE_AA)
 
-            # Badge "TRACKING" si activo
-            if self._tracking:
-                cv2.putText(out, "TRACKING", (12, 36),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 220, 80), 2, cv2.LINE_AA)
+            # Badge de estado en la esquina
+            if self._tracking and self.dashboard and self.servos_on:
+                label_color = (0, 220, 80)
+                label_text  = "CENTRANDO"
+            elif self._tracking:
+                label_color = (0, 180, 255)
+                label_text  = "TRACKING VISUAL"
+            else:
+                label_color = (160, 160, 160)
+                label_text  = "DETECTADO"
+            cv2.putText(out, label_text, (12, 36),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, label_color, 2, cv2.LINE_AA)
 
             self._det_status.configure(text="● Pieza roja detectada",
                                         text_color="#4CAF50")
-            self._det_px.configure(text=f"Imagen:   {cx} px,   {cy} px")
+            self._det_px.configure(text=f"Error centro:   X={err_x:+d} px,   Y={err_y:+d} px")
             self._det_xy.configure(
-                text=f"Robot target:   X={robot_x:.1f}   Y={robot_y:.1f} mm")
+                text=f"Robot pos:   X={self._cur_pose[0]:.1f}   Y={self._cur_pose[1]:.1f} mm")
 
-            # Mover robot solo si tracking activo Y robot listo
+            # Mover robot si tracking activo, robot listo, y pieza fuera de dead zone
             if self._tracking and self.dashboard and self.servos_on:
-                moved = (self._last_px is None or
-                         max(abs(cx - self._last_px[0]),
-                             abs(cy - self._last_px[1])) >= DEAD_ZONE_PX)
-                if moved:
-                    self._last_px = (cx, cy)
+                error_dist = max(abs(err_x), abs(err_y))
+                if (error_dist >= DEAD_ZONE_PX and
+                        time.time() - self._last_cmd_t >= MIN_CMD_INTERVAL):
+                    self._last_cmd_t = time.time()   # reservar slot antes de spawnear
                     threading.Thread(
-                        target=self._move_xy,
-                        args=(robot_x, robot_y),
+                        target=self._move_delta,
+                        args=(err_x, err_y),
                         daemon=True).start()
         else:
-            self._last_px = None
             self._det_status.configure(text="● Sin detección",
                                         text_color="#FF6B6B")
-            self._det_px.configure(text="Imagen:   —  px,   —  px")
-            self._det_xy.configure(text="Robot target:   X=—   Y=— mm")
+            self._det_px.configure(text="Error centro:   —  px,   —  px")
+            self._det_xy.configure(
+                text=f"Robot pos:   X={self._cur_pose[0]:.1f}   Y={self._cur_pose[1]:.1f} mm")
 
         # Escalar al tamaño actual del label manteniendo aspecto
         lw = max(self._vid_lbl.winfo_width(),  400)
@@ -648,18 +661,47 @@ class TrackerApp(ctk.CTk):
                 fg_color="#1B5E20", hover_color="#0A3D10")
             self._log("Tracking detenido", "WARN")
 
-    def _move_xy(self, tx: float, ty: float):
-        now = time.time()
-        if now - self._last_cmd_t < MIN_CMD_INTERVAL:
-            return
-        _, _, z, rx, ry, rz = list(self._cur_pose)
-        with self._cmd_lock:
-            resp = self.dashboard.MovL(
-                tx, ty, z, rx, ry, rz, 0, speed=ROBOT_SPEED_V)
-        self._last_cmd_t = time.time()
-        nums = parse_nums(resp)
-        self._log(f"MovL  X={tx:.0f}  Y={ty:.0f}",
-                  "OK" if (nums and nums[0] == 0) else "ERR")
+    def _move_delta(self, err_px_x: float, err_px_y: float):
+        """
+        Mueve el robot un delta proporcional al error en píxeles.
+        Stop() vacía la cola de movimiento antes de cada MovJ para evitar -30001.
+        GetPose + Stop + MovJ comparten el mismo lock (un solo socket TCP).
+        """
+        try:
+            with self._cmd_lock:
+                # Vaciar la cola del robot — elimina -30001 (queue overflow)
+                self.dashboard.Stop()
+                time.sleep(0.05)   # espera a que Stop surta efecto
+
+                rp   = self.dashboard.GetPose()
+                nums = parse_nums(rp)
+                if not (nums and len(nums) >= 7):
+                    self._log(f"GetPose sin datos: {rp}", "ERR")
+                    return
+                cur = list(nums[1:7])
+                self._cur_pose = cur
+
+                x, y, z, rx, ry, rz = cur
+
+                delta_x = max(-MAX_DELTA_MM,
+                              min(MAX_DELTA_MM, err_px_x * MM_PER_PIXEL_X * TRACKING_GAIN))
+                delta_y = max(-MAX_DELTA_MM,
+                              min(MAX_DELTA_MM, err_px_y * MM_PER_PIXEL_Y * TRACKING_GAIN))
+                tx = x + delta_x
+                ty = y + delta_y
+
+                resp = self.dashboard.MovJ(tx, ty, z, rx, ry, rz, 0)
+
+            nums_r = parse_nums(resp)
+            ok     = bool(nums_r and nums_r[0] == 0)
+            raw    = resp.strip() if resp else "(sin respuesta)"
+            self._log(
+                f"[{x:.0f},{y:.0f}] Δ[{delta_x:+.1f},{delta_y:+.1f}]"
+                f" → [{tx:.0f},{ty:.0f}]  {raw}",
+                "OK" if ok else "ERR")
+
+        except Exception as e:
+            self._log(f"move_delta error: {e}", "ERR")
 
     # =========================================================================
     # ROBOT ACTIONS
@@ -669,20 +711,50 @@ class TrackerApp(ctk.CTk):
         if not self.connected:
             ip   = self._ip_ent.get().strip()
             port = self._port_ent.get().strip()
-            self._log(f"Conectando a {ip}:{port}...")
-            try:
-                self.dashboard = DobotApiDashboard(ip, int(port))
-                self.connected = True
-                self._status_lbl.configure(text="● CONECTADO", text_color="#4CAF50")
-                self._conn_btn.configure(text="Desconectar",
-                                          fg_color="#7F0000", hover_color="#4A0000")
-                self._ip_ent.configure(state="disabled")
-                self._port_ent.configure(state="disabled")
-                self._set_ctrl(True)
-                self._log(f"Conectado a {ip}", "OK")
-                self._start_fb(ip)
-            except Exception as e:
-                self._log(f"Error conexión: {e}", "ERR")
+
+            self._conn_btn.configure(state="disabled", text="Verificando...")
+            self._log(f"Verificando {ip}:{port}...")
+
+            def run():
+                # ── 1. Test rápido de alcanzabilidad (3 s) ──────────────────
+                try:
+                    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    probe.settimeout(3.0)
+                    probe.connect((ip, int(port)))
+                    probe.close()
+                except Exception as e:
+                    def ui_err():
+                        self._conn_btn.configure(state="normal", text="Conectar")
+                        self._log(f"Robot no alcanzable en {ip}:{port} — {e}", "ERR")
+                    self.after(0, ui_err)
+                    return
+
+                # ── 2. Conexión real ────────────────────────────────────────
+                try:
+                    self.after(0, lambda: self._conn_btn.configure(text="Conectando..."))
+                    dashboard = DobotApiDashboard(ip, int(port))
+                except Exception as e:
+                    def ui_err2():
+                        self._conn_btn.configure(state="normal", text="Conectar")
+                        self._log(f"Error al conectar dashboard: {e}", "ERR")
+                    self.after(0, ui_err2)
+                    return
+
+                def ui_ok():
+                    self.dashboard = dashboard
+                    self.connected = True
+                    self._status_lbl.configure(text="● CONECTADO", text_color="#4CAF50")
+                    self._conn_btn.configure(
+                        text="Desconectar", state="normal",
+                        fg_color="#7F0000", hover_color="#4A0000")
+                    self._ip_ent.configure(state="disabled")
+                    self._port_ent.configure(state="disabled")
+                    self._set_ctrl(True)
+                    self._log(f"Conectado a {ip}", "OK")
+                    self._start_fb(ip)
+                self.after(0, ui_ok)
+
+            threading.Thread(target=run, daemon=True, name="dobot-connect").start()
         else:
             self._do_disconnect()
 
@@ -718,12 +790,31 @@ class TrackerApp(ctk.CTk):
 
         def run():
             if not self.servos_on:
+                # Limpiar errores previos antes de habilitar
+                self._log("Limpiando errores previos...")
+                self.dashboard.ClearError()
+                time.sleep(0.3)
+
                 self._log("Encendiendo servos...")
                 resp = self.dashboard.EnableRobot()
+                raw  = resp.strip() if resp else "(sin respuesta)"
                 nums = parse_nums(resp)
                 ok   = bool(nums and nums[0] == 0)
+                self._log(f"EnableRobot → {raw}", "OK" if ok else "ERR")
+
                 if ok:
                     self.dashboard.SpeedFactor(int(self._spd_slider.get()))
+                    # Leer pose real para inicializar _cur_pose
+                    rp   = self.dashboard.GetPose()
+                    np_  = parse_nums(rp)
+                    if np_ and len(np_) >= 7:
+                        self._cur_pose = list(np_[1:7])
+                        self._log(
+                            f"Pose inicial: X={self._cur_pose[0]:.1f}  "
+                            f"Y={self._cur_pose[1]:.1f}  "
+                            f"Z={self._cur_pose[2]:.1f}", "OK")
+                    else:
+                        self._log(f"GetPose → {rp.strip() if rp else '?'}", "WARN")
 
                 def ui():
                     if ok:
@@ -732,9 +823,7 @@ class TrackerApp(ctk.CTk):
                             text="🔴  Apagar Servos",
                             fg_color="#7F0000", hover_color="#4A0000")
                         self._set_motion(True)
-                        self._log("Servos encendidos", "OK")
-                    else:
-                        self._log(f"EnableRobot: {resp.strip()}", "ERR")
+                        self._log("Servos listos", "OK")
                 self.after(0, ui)
             else:
                 self.dashboard.DisableRobot()
@@ -823,12 +912,23 @@ class TrackerApp(ctk.CTk):
         self._stop_fb.clear()
 
         def loop():
+            # Verificar alcanzabilidad del puerto 30004 antes de intentar conectar
+            try:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe.settimeout(3.0)
+                probe.connect((ip, 30004))
+                probe.close()
+            except Exception:
+                self._log("Feedback (30004) no disponible — usando GetPose()", "WARN")
+                return   # Feedback es opcional; el app funciona sin él
+
             try:
                 self.fb_api = DobotApiFeedBack(ip, 30004)
                 self._log(f"Feedback {ip}:30004", "OK")
             except Exception as e:
-                self._log(f"Feedback error: {e}", "ERR")
+                self._log(f"Feedback error: {e}", "WARN")
                 return
+
             while not self._stop_fb.is_set():
                 try:
                     data = self.fb_api.feedBackData()
@@ -842,6 +942,8 @@ class TrackerApp(ctk.CTk):
                         self._fb['pose']   = list(data['ToolVectorActual'][0])
                         self._fb['mode']   = int(data['RobotMode'][0])
                         self._fb['valid']  = True
+                        # Mantener _cur_pose sincronizado con feedback en tiempo real
+                        self._cur_pose = list(self._fb['pose'])
                 except Exception:
                     pass
 
