@@ -29,11 +29,16 @@ ROBOT_ORIGIN_Y   =   0.0
 MM_PER_PIXEL_X   =   0.5
 MM_PER_PIXEL_Y   =  -0.5
 
-# ─── TRACKING ────────────────────────────────────────────────────────────────
-DEAD_ZONE_PX     = 15      # error mínimo en px desde el centro para mover el robot
-MIN_CMD_INTERVAL = 0.70    # segundos entre comandos (>= tiempo de ejecución del MovJ)
-TRACKING_GAIN    = 1.0     # fracción del error a corregir por paso (0.1=suave, 1.0=agresivo)
-MAX_DELTA_MM     = 40.0    # máximo desplazamiento por comando (mm) — seguridad
+# ─── TRACKING (MoveJog) ──────────────────────────────────────────────────────
+DEAD_ZONE_PX     = 15      # error mínimo en px para mover el robot
+MIN_CMD_INTERVAL = 0.70    # fallback sin feedback
+TRACKING_GAIN    = 1.0     # no usado en MoveJog, reservado
+MAX_DELTA_MM     = 40.0    # no usado en MoveJog, reservado
+JOG_MS_PER_PX   = 2.0     # ms de jog por pixel de error (default; slider lo sobreescribe)
+JOG_MS_MIN      = 30      # duración mínima de jog (ms)
+JOG_MS_MAX      = 200     # duración máxima de jog (ms) — corto para evitar overshoot
+JOG_SETTLE_MS   = 100     # pausa entre ejes (ms)
+JOG_CYCLE_MS    = 220     # pausa post-ciclo completo (ms) — permite que el robot frene
 
 # ─── DETECCION ROJO (HSV) ────────────────────────────────────────────────────
 RED_L1 = np.array([  0, 100,  80])
@@ -105,12 +110,16 @@ class TrackerApp(ctk.CTk):
         self._cm, self._cp_btn, self._cv = [], [], []
 
         # Camera / tracking
-        self._cap         = None
-        self._cam_on      = False
-        self._tracking    = False
-        self._last_cmd_t  = 0.0
-        self._last_px     = None
-        self._photo       = None
+        self._cap            = None
+        self._cam_on         = False
+        self._tracking       = False
+        self._last_cmd_t     = 0.0
+        self._last_px        = None
+        self._photo          = None
+        self._track_pending  = None          # latest (err_px_x, err_px_y)
+        self._track_tgt_lock = threading.Lock()
+        self._track_worker   = None
+        self._last_centroid  = None          # (cx, cy) más reciente, para auto-calibración
 
         self._build_ui()
         self._poll_fb_ui()
@@ -184,8 +193,8 @@ class TrackerApp(ctk.CTk):
         self._hdr(f, "CONEXIÓN ROBOT", 8)
         ctk.CTkLabel(f, text="IP del Robot").grid(
             row=9, column=0, padx=14, sticky="w")
-        self._ip_ent = ctk.CTkEntry(f, placeholder_text="192.168.5.1")
-        self._ip_ent.insert(0, "192.168.5.1")
+        self._ip_ent = ctk.CTkEntry(f, placeholder_text="192.168.10.103")
+        self._ip_ent.insert(0, "192.168.10.103")
         self._ip_ent.grid(row=10, column=0, padx=14, pady=(0, 4), sticky="ew")
         ctk.CTkLabel(f, text="Puerto").grid(
             row=11, column=0, padx=14, sticky="w")
@@ -321,6 +330,13 @@ class TrackerApp(ctk.CTk):
             lbl.pack()
             self._pose_lbl.append(lbl)
 
+        self._sep(f, 17)
+        self._test_btn = ctk.CTkButton(
+            f, text="🔬  Probar MovJ (+20 mm X)", height=34,
+            fg_color="#1A237E", hover_color="#0D1B6E",
+            command=self._test_movement, state="disabled")
+        self._test_btn.grid(row=18, column=0, padx=14, pady=(0, 14), sticky="ew")
+
     def _joint_row(self, parent, idx, row):
         fr = ctk.CTkFrame(parent, fg_color=("gray85", "gray20"), corner_radius=8)
         fr.grid(row=row, column=0, padx=12, pady=2, sticky="ew")
@@ -398,11 +414,60 @@ class TrackerApp(ctk.CTk):
             font=ctk.CTkFont(size=14, weight="bold"),
             fg_color="#1B5E20", hover_color="#0A3D10",
             command=self._toggle_tracking, state="disabled")
-        self._track_btn.grid(row=2, column=0, padx=14, pady=(0, 8), sticky="ew")
+        self._track_btn.grid(row=2, column=0, padx=14, pady=(0, 6), sticky="ew")
+
+        # ── Configuración de ejes de tracking ────────────────────────────────
+        ax_frame = ctk.CTkFrame(f, fg_color=("gray85", "gray20"), corner_radius=8)
+        ax_frame.grid(row=3, column=0, padx=14, pady=(0, 8), sticky="ew")
+        ax_frame.grid_columnconfigure((0, 1), weight=1)
+
+        self._hdr(ax_frame, "EJES DE TRACKING  (ajustar si el robot se aleja)", 0, span=2)
+
+        ctk.CTkLabel(ax_frame, text="Cam X →",
+                     font=ctk.CTkFont(size=11)).grid(
+            row=1, column=0, padx=(10, 2), pady=(2, 6), sticky="w")
+        self._cam_x_map = ctk.StringVar(value="X-")
+        ctk.CTkOptionMenu(ax_frame, values=["X+", "X-", "Y+", "Y-"],
+                          variable=self._cam_x_map,
+                          width=80, height=28,
+                          font=ctk.CTkFont(size=12)).grid(
+            row=1, column=1, padx=(2, 10), pady=(2, 6), sticky="ew")
+
+        ctk.CTkLabel(ax_frame, text="Cam Y →",
+                     font=ctk.CTkFont(size=11)).grid(
+            row=2, column=0, padx=(10, 2), pady=(2, 6), sticky="w")
+        self._cam_y_map = ctk.StringVar(value="Y-")
+        ctk.CTkOptionMenu(ax_frame, values=["X+", "X-", "Y+", "Y-"],
+                          variable=self._cam_y_map,
+                          width=80, height=28,
+                          font=ctk.CTkFont(size=12)).grid(
+            row=2, column=1, padx=(2, 10), pady=(2, 6), sticky="ew")
+
+        self._calib_btn = ctk.CTkButton(
+            ax_frame, text="🎯  Auto-calibrar Ejes", height=30,
+            fg_color="#4A148C", hover_color="#311B92",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._auto_calibrate, state="disabled")
+        self._calib_btn.grid(row=3, column=0, columnspan=2,
+                             padx=10, pady=(0, 4), sticky="ew")
+
+        gain_row = ctk.CTkFrame(ax_frame, fg_color="transparent")
+        gain_row.grid(row=4, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+        gain_row.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(gain_row, text="Sensibilidad:",
+                     font=ctk.CTkFont(size=11)).grid(row=0, column=0, padx=(0, 6))
+        self._gain_lbl = ctk.CTkLabel(gain_row, text="2 ms/px",
+                                       font=ctk.CTkFont(size=11, weight="bold"), width=60)
+        self._gain_lbl.grid(row=0, column=2, padx=(6, 0))
+        self._gain_slider = ctk.CTkSlider(
+            gain_row, from_=1, to=10, number_of_steps=9,
+            command=lambda v: self._gain_lbl.configure(text=f"{int(v)} ms/px"))
+        self._gain_slider.set(2)
+        self._gain_slider.grid(row=0, column=1, sticky="ew")
 
         # Estado detección
         det = ctk.CTkFrame(f, fg_color=("gray85", "gray20"), corner_radius=8)
-        det.grid(row=3, column=0, padx=14, pady=(0, 14), sticky="ew")
+        det.grid(row=4, column=0, padx=14, pady=(0, 14), sticky="ew")
         det.grid_columnconfigure(0, weight=1)
 
         self._hdr(det, "DETECCIÓN", 0)
@@ -484,6 +549,8 @@ class TrackerApp(ctk.CTk):
         s = "normal" if on else "disabled"
         for b in self._jm + self._jp + self._cm + self._cp_btn:
             b.configure(state=s)
+        self._test_btn.configure(state=s)
+        self._calib_btn.configure(state=s)
         if not on:
             self._tracking = False
 
@@ -572,6 +639,7 @@ class TrackerApp(ctk.CTk):
 
         if centroid:
             cx, cy = centroid
+            self._last_centroid = (cx, cy)    # para auto-calibración
 
             # Error en píxeles desde el centro de la imagen
             err_x = cx - cx0   # positivo = pieza a la derecha del centro
@@ -609,17 +677,17 @@ class TrackerApp(ctk.CTk):
             self._det_xy.configure(
                 text=f"Robot pos:   X={self._cur_pose[0]:.1f}   Y={self._cur_pose[1]:.1f} mm")
 
-            # Mover robot si tracking activo, robot listo, y pieza fuera de dead zone
+            # Publicar target al worker thread si tracking activo y pieza fuera de dead zone
             if self._tracking and self.dashboard and self.servos_on:
                 error_dist = max(abs(err_x), abs(err_y))
-                if (error_dist >= DEAD_ZONE_PX and
-                        time.time() - self._last_cmd_t >= MIN_CMD_INTERVAL):
-                    self._last_cmd_t = time.time()   # reservar slot antes de spawnear
-                    threading.Thread(
-                        target=self._move_delta,
-                        args=(err_x, err_y),
-                        daemon=True).start()
+                if error_dist >= DEAD_ZONE_PX:
+                    with self._track_tgt_lock:
+                        self._track_pending = (float(err_x), float(err_y))
         else:
+            # Sin objeto rojo: cancelar target pendiente para que el robot no se mueva
+            with self._track_tgt_lock:
+                self._track_pending = None
+            self._last_centroid = None
             self._det_status.configure(text="● Sin detección",
                                         text_color="#FF6B6B")
             self._det_px.configure(text="Error centro:   —  px,   —  px")
@@ -645,63 +713,282 @@ class TrackerApp(ctk.CTk):
         if not self._tracking:
             self._tracking = True
             self._last_px  = None
+            with self._track_tgt_lock:
+                self._track_pending = None
             self._track_btn.configure(
                 text="⬛  PARAR TRACKING",
                 fg_color="#7F0000", hover_color="#4A0000")
-            # Avisar si no hay robot para mover
             if not (self.dashboard and self.servos_on):
                 self._log("Tracking visual activo (sin robot conectado)", "WARN")
             else:
-                self._log("Tracking iniciado — robot siguiendo pieza", "OK")
+                self._track_worker = threading.Thread(
+                    target=self._tracking_worker, daemon=True, name="track-worker")
+                self._track_worker.start()
+                self._log("Tracking iniciado — worker thread activo", "OK")
         else:
             self._tracking = False
             self._last_px  = None
+            with self._track_tgt_lock:
+                self._track_pending = None
             self._track_btn.configure(
                 text="▶  INICIAR TRACKING",
                 fg_color="#1B5E20", hover_color="#0A3D10")
+            # Detener el robot al parar tracking
+            if self.dashboard and self.servos_on:
+                threading.Thread(
+                    target=lambda: self.dashboard.Stop(), daemon=True).start()
             self._log("Tracking detenido", "WARN")
 
-    def _move_delta(self, err_px_x: float, err_px_y: float):
+    def _tracking_worker(self):
         """
-        Mueve el robot un delta proporcional al error en píxeles.
-        Stop() vacía la cola de movimiento antes de cada MovJ para evitar -30001.
-        GetPose + Stop + MovJ comparten el mismo lock (un solo socket TCP).
+        Tracking via MoveJog (comando directo, sin cola de movimiento).
+        MoveJog nunca produce -30001/-10000 porque no usa el command queue.
+        Eje X primero, luego Y, proporcional al error en píxeles.
         """
-        try:
+        self._log("Worker tracking MoveJog iniciado", "OK")
+
+        def jog(axis: str, ms: float):
             with self._cmd_lock:
-                # Vaciar la cola del robot — elimina -30001 (queue overflow)
-                self.dashboard.Stop()
-                time.sleep(0.05)   # espera a que Stop surta efecto
+                self.dashboard.MoveJog(axis)
+            time.sleep(ms / 1000.0)
+            with self._cmd_lock:
+                self.dashboard.MoveJog("")
 
-                rp   = self.dashboard.GetPose()
-                nums = parse_nums(rp)
-                if not (nums and len(nums) >= 7):
-                    self._log(f"GetPose sin datos: {rp}", "ERR")
-                    return
-                cur = list(nums[1:7])
-                self._cur_pose = cur
+        while self._tracking:
+            with self._track_tgt_lock:
+                pending = self._track_pending
+                self._track_pending = None
 
-                x, y, z, rx, ry, rz = cur
+            if pending is None or not (self.dashboard and self.servos_on):
+                time.sleep(0.04)
+                continue
 
-                delta_x = max(-MAX_DELTA_MM,
-                              min(MAX_DELTA_MM, err_px_x * MM_PER_PIXEL_X * TRACKING_GAIN))
-                delta_y = max(-MAX_DELTA_MM,
-                              min(MAX_DELTA_MM, err_px_y * MM_PER_PIXEL_Y * TRACKING_GAIN))
-                tx = x + delta_x
-                ty = y + delta_y
+            err_px_x, err_px_y = pending
+            abs_x, abs_y = abs(err_px_x), abs(err_px_y)
 
-                resp = self.dashboard.MovJ(tx, ty, z, rx, ry, rz, 0)
+            # Leer configuración de ejes desde la UI
+            _MAP = {"X+":("X",+1),"X-":("X",-1),"Y+":("Y",+1),"Y-":("Y",-1)}
+            x_ax, x_sg = _MAP.get(self._cam_x_map.get(), ("X", -1))
+            y_ax, y_sg = _MAP.get(self._cam_y_map.get(), ("Y", -1))
+            gain = int(self._gain_slider.get())
 
+            try:
+                parts = []
+                dir_x = "+" if (err_px_x * x_sg) > 0 else "-"
+                dir_y = "+" if (err_px_y * y_sg) > 0 else "-"
+
+                if abs_x >= DEAD_ZONE_PX:
+                    t_ms = max(JOG_MS_MIN, min(JOG_MS_MAX, abs_x * gain))
+                    jog(f"{x_ax}{dir_x}", t_ms)
+                    parts.append(f"{x_ax}{dir_x} {err_px_x:+.0f}px/{t_ms:.0f}ms")
+                    if self._tracking and abs_y >= DEAD_ZONE_PX:
+                        time.sleep(JOG_SETTLE_MS / 1000.0)
+
+                if self._tracking and abs_y >= DEAD_ZONE_PX:
+                    t_ms = max(JOG_MS_MIN, min(JOG_MS_MAX, abs_y * gain))
+                    jog(f"{y_ax}{dir_y}", t_ms)
+                    parts.append(f"{y_ax}{dir_y} {err_px_y:+.0f}px/{t_ms:.0f}ms")
+
+                if parts:
+                    self._log("  ".join(parts), "OK")
+                    # Esperar que el robot frene antes del próximo ciclo
+                    time.sleep(JOG_CYCLE_MS / 1000.0)
+
+            except Exception as e:
+                self._log(f"tracking worker: {e}", "ERR")
+                with self._cmd_lock:
+                    try:
+                        self.dashboard.MoveJog("")
+                    except Exception:
+                        pass
+                time.sleep(0.15)
+
+        # Asegurar que el jog quede parado al finalizar
+        if self.dashboard and self.servos_on:
+            try:
+                with self._cmd_lock:
+                    self.dashboard.MoveJog("")
+            except Exception:
+                pass
+        self._log("Worker tracking finalizado", "WARN")
+
+    def _test_movement(self):
+        """
+        Diagnóstico completo:
+          1. GetErrorID  — muestra alarmas activas
+          2. GetPose     — verifica lectura de posición
+          3. Stop + ClearError — limpia estado
+          4. MovJ +10mm X — prueba command queue
+          5. MoveJog X+ 600ms — prueba comando directo (siempre debería funcionar)
+        """
+        if not (self.connected and self.servos_on):
+            self._log("Robot no habilitado — enciende servos primero", "WARN")
+            return
+        if self._tracking:
+            self._log("Detén el tracking antes de probar", "WARN")
+            return
+
+        def run():
+            self._log("══════ DIAGNÓSTICO DE MOVIMIENTO ══════")
+
+            # 1. Estado de errores
+            with self._cmd_lock:
+                err_r = self.dashboard.GetErrorID()
+            self._log(f"GetErrorID → {err_r.strip() if err_r else '(vacío)'}")
+
+            # 2. Posición actual
+            with self._cmd_lock:
+                rp = self.dashboard.GetPose()
+            nums = parse_nums(rp)
+            if not (nums and len(nums) >= 7):
+                self._log(f"GetPose falló: {rp}", "ERR")
+                return
+            x, y, z, rx, ry, rz = nums[1:7]
+            self._log(f"Pose: X={x:.1f}  Y={y:.1f}  Z={z:.1f}", "OK")
+
+            # 3. Limpiar cola y errores
+            self._log("Stop() + ClearError()...")
+            with self._cmd_lock:
+                r_stop = self.dashboard.Stop()
+            self._log(f"  Stop  → {r_stop.strip() if r_stop else '?'}")
+            time.sleep(0.4)
+            with self._cmd_lock:
+                r_clr = self.dashboard.ClearError()
+            self._log(f"  Clear → {r_clr.strip() if r_clr else '?'}")
+            time.sleep(0.2)
+
+            # 4. Prueba MovJ (command queue)
+            self._log("── Prueba MovJ +10mm X ──")
+            with self._cmd_lock:
+                resp = self.dashboard.MovJ(x + 10, y, z, rx, ry, rz, 0)
             nums_r = parse_nums(resp)
-            ok     = bool(nums_r and nums_r[0] == 0)
-            raw    = resp.strip() if resp else "(sin respuesta)"
-            self._log(
-                f"[{x:.0f},{y:.0f}] Δ[{delta_x:+.1f},{delta_y:+.1f}]"
-                f" → [{tx:.0f},{ty:.0f}]  {raw}",
-                "OK" if ok else "ERR")
+            movj_ok = bool(nums_r and nums_r[0] == 0)
+            self._log(f"MovJ → {resp.strip() if resp else '(sin resp)'}",
+                      "OK" if movj_ok else "ERR")
+            if movj_ok:
+                time.sleep(2.0)
+                with self._cmd_lock:
+                    self.dashboard.MovJ(x, y, z, rx, ry, rz, 0)
+                self._log("MovJ retorno enviado", "OK")
+                time.sleep(2.0)
 
-        except Exception as e:
-            self._log(f"move_delta error: {e}", "ERR")
+            # 5. Prueba MoveJog (comando directo, sin cola)
+            self._log("── Prueba MoveJog X+ 600ms ──")
+            with self._cmd_lock:
+                r_jog = self.dashboard.MoveJog("X+")
+            self._log(f"MoveJog X+ → {r_jog.strip() if r_jog else '?'}")
+            time.sleep(0.6)
+            with self._cmd_lock:
+                r_stop2 = self.dashboard.MoveJog("")
+            self._log(f"MoveJog stop → {r_stop2.strip() if r_stop2 else '?'}", "OK")
+
+            self._log("══════ FIN DIAGNÓSTICO ══════",
+                      "OK" if movj_ok else "WARN")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _auto_calibrate(self):
+        """
+        Auto-calibración de ejes de tracking.
+        Joga X+ 300ms y Y+ 300ms, mide cómo se mueve el centroide en la imagen,
+        y determina automáticamente el mapeo correcto Cam X → y Cam Y →.
+        Requiere: objeto rojo visible, servos encendidos, tracking parado.
+        """
+        if not (self.connected and self.servos_on):
+            self._log("Robot no habilitado — enciende servos primero", "WARN")
+            return
+        if self._tracking:
+            self._log("Detén el tracking antes de calibrar", "WARN")
+            return
+        if self._last_centroid is None:
+            self._log("Necesita un objeto rojo visible para calibrar", "WARN")
+            return
+
+        def snap():
+            """Lee centroide estable tras 0.3 s."""
+            time.sleep(0.35)
+            return self._last_centroid   # None si se perdió
+
+        def do_jog(axis: str, ms: int):
+            with self._cmd_lock:
+                self.dashboard.MoveJog(axis)
+            time.sleep(ms / 1000.0)
+            with self._cmd_lock:
+                self.dashboard.MoveJog("")
+
+        def run():
+            JOG_MS = 350   # duración de cada jog de prueba
+
+            self._log("══ AUTO-CALIBRACIÓN DE EJES ══")
+            c0 = snap()
+            if c0 is None:
+                self._log("Sin objeto rojo — abortando", "ERR")
+                return
+            self._log(f"Centroide base: ({c0[0]}, {c0[1]})", "OK")
+
+            # ── Prueba X+ ──────────────────────────────────────────────────
+            self._log("Jog X+ ...")
+            do_jog("X+", JOG_MS)
+            c_xp = snap()
+            do_jog("X-", JOG_MS)   # deshacer
+            time.sleep(0.35)
+            c_ret = snap()          # centroide de regreso (referencia Y)
+
+            if c_xp is None or c_ret is None:
+                self._log("Perdí el objeto durante calibración — aborto", "ERR")
+                return
+
+            dx_X = c_xp[0] - c0[0]    # cómo X+ mueve el centroide en X imagen
+            dy_X = c_xp[1] - c0[1]    # cómo X+ mueve el centroide en Y imagen
+            self._log(f"  X+ → centroide Δ=({dx_X:+d}, {dy_X:+d}) px")
+
+            # ── Prueba Y+ ──────────────────────────────────────────────────
+            self._log("Jog Y+ ...")
+            do_jog("Y+", JOG_MS)
+            c_yp = snap()
+            do_jog("Y-", JOG_MS)   # deshacer
+            time.sleep(0.35)
+
+            if c_yp is None:
+                self._log("Perdí el objeto durante calibración Y — aborto", "ERR")
+                return
+
+            dx_Y = c_yp[0] - c_ret[0]  # cómo Y+ mueve el centroide en X imagen
+            dy_Y = c_yp[1] - c_ret[1]  # cómo Y+ mueve el centroide en Y imagen
+            self._log(f"  Y+ → centroide Δ=({dx_Y:+d}, {dy_Y:+d}) px")
+
+            # ── Determinar mapeo ───────────────────────────────────────────
+            # Para centrar: cuando err_x > 0 (objeto a la derecha),
+            # necesitamos el jog que hace dx NEGATIVO (mueve centroide a la izquierda).
+            # Ganamos si |efecto en imagen X| > umbral mínimo (5 px).
+            MIN_EFFECT = 5
+
+            # Eje que domina en imagen X
+            if abs(dx_X) >= abs(dx_Y) and abs(dx_X) >= MIN_EFFECT:
+                # Robot X controla imagen X
+                cam_x = "X+" if dx_X < 0 else "X-"
+            elif abs(dx_Y) > abs(dx_X) and abs(dx_Y) >= MIN_EFFECT:
+                # Robot Y controla imagen X
+                cam_x = "Y+" if dx_Y < 0 else "Y-"
+            else:
+                cam_x = self._cam_x_map.get()
+                self._log("Efecto en X insuficiente — sin cambio en Cam X", "WARN")
+
+            # Eje que domina en imagen Y
+            if abs(dy_Y) >= abs(dy_X) and abs(dy_Y) >= MIN_EFFECT:
+                cam_y = "Y+" if dy_Y < 0 else "Y-"
+            elif abs(dy_X) > abs(dy_Y) and abs(dy_X) >= MIN_EFFECT:
+                cam_y = "X+" if dy_X < 0 else "X-"
+            else:
+                cam_y = self._cam_y_map.get()
+                self._log("Efecto en Y insuficiente — sin cambio en Cam Y", "WARN")
+
+            self.after(0, lambda: self._cam_x_map.set(cam_x))
+            self.after(0, lambda: self._cam_y_map.set(cam_y))
+            self._log(f"Resultado: Cam X → {cam_x}   Cam Y → {cam_y}", "OK")
+            self._log("══ FIN AUTO-CALIBRACIÓN ══", "OK")
+
+        threading.Thread(target=run, daemon=True).start()
 
     # =========================================================================
     # ROBOT ACTIONS
@@ -790,7 +1077,7 @@ class TrackerApp(ctk.CTk):
 
         def run():
             if not self.servos_on:
-                # Limpiar errores previos antes de habilitar
+                # Limpiar errores y vaciar cola ANTES de habilitar
                 self._log("Limpiando errores previos...")
                 self.dashboard.ClearError()
                 time.sleep(0.3)
@@ -803,6 +1090,12 @@ class TrackerApp(ctk.CTk):
                 self._log(f"EnableRobot → {raw}", "OK" if ok else "ERR")
 
                 if ok:
+                    # Vaciar cualquier cola residual del firmware
+                    self.dashboard.Stop()
+                    time.sleep(0.4)
+                    self.dashboard.ClearError()
+                    time.sleep(0.1)
+
                     self.dashboard.SpeedFactor(int(self._spd_slider.get()))
                     # Leer pose real para inicializar _cur_pose
                     rp   = self.dashboard.GetPose()
