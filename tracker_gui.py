@@ -107,7 +107,7 @@ class TrackerApp(ctk.CTk):
 
         # Jog widget lists
         self._jm, self._jp, self._jv = [], [], []
-        self._cm, self._cp_btn, self._cv = [], [], []
+        self._cm, self._cp_btn, self._cv, self._cv_indices = [], [], [], []
 
         # Camera / tracking
         self._cap            = None
@@ -372,6 +372,7 @@ class TrackerApp(ctk.CTk):
                          font=ctk.CTkFont(size=11), text_color="#4FC3F7", width=82)
         v.grid(row=0, column=1)
         self._cv.append(v)
+        self._cv_indices.append(idx)
         bm = ctk.CTkButton(fr, text="−", width=34, height=26,
                            font=ctk.CTkFont(size=14, weight="bold"),
                            fg_color="#37474F", hover_color="#263238",
@@ -416,58 +417,36 @@ class TrackerApp(ctk.CTk):
             command=self._toggle_tracking, state="disabled")
         self._track_btn.grid(row=2, column=0, padx=14, pady=(0, 6), sticky="ew")
 
-        # ── Configuración de ejes de tracking ────────────────────────────────
-        ax_frame = ctk.CTkFrame(f, fg_color=("gray85", "gray20"), corner_radius=8)
-        ax_frame.grid(row=3, column=0, padx=14, pady=(0, 8), sticky="ew")
-        ax_frame.grid_columnconfigure((0, 1), weight=1)
-
-        self._hdr(ax_frame, "EJES DE TRACKING  (ajustar si el robot se aleja)", 0, span=2)
-
-        ctk.CTkLabel(ax_frame, text="Cam X →",
-                     font=ctk.CTkFont(size=11)).grid(
-            row=1, column=0, padx=(10, 2), pady=(2, 6), sticky="w")
+        # Mapeo de ejes (interno — X robot controla X imagen, Y robot controla Y imagen)
         self._cam_x_map = ctk.StringVar(value="X-")
-        ctk.CTkOptionMenu(ax_frame, values=["X+", "X-", "Y+", "Y-"],
-                          variable=self._cam_x_map,
-                          width=80, height=28,
-                          font=ctk.CTkFont(size=12)).grid(
-            row=1, column=1, padx=(2, 10), pady=(2, 6), sticky="ew")
-
-        ctk.CTkLabel(ax_frame, text="Cam Y →",
-                     font=ctk.CTkFont(size=11)).grid(
-            row=2, column=0, padx=(10, 2), pady=(2, 6), sticky="w")
         self._cam_y_map = ctk.StringVar(value="Y-")
-        ctk.CTkOptionMenu(ax_frame, values=["X+", "X-", "Y+", "Y-"],
-                          variable=self._cam_y_map,
-                          width=80, height=28,
-                          font=ctk.CTkFont(size=12)).grid(
-            row=2, column=1, padx=(2, 10), pady=(2, 6), sticky="ew")
 
+        # Botón de auto-calibración
         self._calib_btn = ctk.CTkButton(
-            ax_frame, text="🎯  Auto-calibrar Ejes", height=30,
+            f, text="🎯  Auto-calibrar Ejes", height=34,
             fg_color="#4A148C", hover_color="#311B92",
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._auto_calibrate, state="disabled")
-        self._calib_btn.grid(row=3, column=0, columnspan=2,
-                             padx=10, pady=(0, 4), sticky="ew")
+        self._calib_btn.grid(row=3, column=0, padx=14, pady=(0, 6), sticky="ew")
 
-        gain_row = ctk.CTkFrame(ax_frame, fg_color="transparent")
-        gain_row.grid(row=4, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+        # Slider de sensibilidad de tracking
+        gain_row = ctk.CTkFrame(f, fg_color=("gray85", "gray20"), corner_radius=8)
+        gain_row.grid(row=4, column=0, padx=14, pady=(0, 8), sticky="ew")
         gain_row.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(gain_row, text="Sensibilidad:",
-                     font=ctk.CTkFont(size=11)).grid(row=0, column=0, padx=(0, 6))
-        self._gain_lbl = ctk.CTkLabel(gain_row, text="2 ms/px",
-                                       font=ctk.CTkFont(size=11, weight="bold"), width=60)
-        self._gain_lbl.grid(row=0, column=2, padx=(6, 0))
+        ctk.CTkLabel(gain_row, text="Sensibilidad tracking:",
+                     font=ctk.CTkFont(size=11)).grid(row=0, column=0, padx=(10, 6), pady=8)
+        self._gain_lbl = ctk.CTkLabel(gain_row, text="×1.0",
+                                       font=ctk.CTkFont(size=11, weight="bold"), width=48)
+        self._gain_lbl.grid(row=0, column=2, padx=(6, 10))
         self._gain_slider = ctk.CTkSlider(
             gain_row, from_=1, to=10, number_of_steps=9,
-            command=lambda v: self._gain_lbl.configure(text=f"{int(v)} ms/px"))
-        self._gain_slider.set(2)
-        self._gain_slider.grid(row=0, column=1, sticky="ew")
+            command=lambda v: self._gain_lbl.configure(text=f"×{v/5:.1f}"))
+        self._gain_slider.set(5)
+        self._gain_slider.grid(row=0, column=1, sticky="ew", pady=8)
 
         # Estado detección
         det = ctk.CTkFrame(f, fg_color=("gray85", "gray20"), corner_radius=8)
-        det.grid(row=4, column=0, padx=14, pady=(0, 14), sticky="ew")
+        det.grid(row=5, column=0, padx=14, pady=(0, 14), sticky="ew")
         det.grid_columnconfigure(0, weight=1)
 
         self._hdr(det, "DETECCIÓN", 0)
@@ -677,12 +656,14 @@ class TrackerApp(ctk.CTk):
             self._det_xy.configure(
                 text=f"Robot pos:   X={self._cur_pose[0]:.1f}   Y={self._cur_pose[1]:.1f} mm")
 
-            # Publicar target al worker thread si tracking activo y pieza fuera de dead zone
+            # Actualizar error para el worker (siempre, para que vea el estado actual)
             if self._tracking and self.dashboard and self.servos_on:
                 error_dist = max(abs(err_x), abs(err_y))
-                if error_dist >= DEAD_ZONE_PX:
-                    with self._track_tgt_lock:
+                with self._track_tgt_lock:
+                    if error_dist >= DEAD_ZONE_PX:
                         self._track_pending = (float(err_x), float(err_y))
+                    else:
+                        self._track_pending = None   # dentro de dead zone → parar
         else:
             # Sin objeto rojo: cancelar target pendiente para que el robot no se mueva
             with self._track_tgt_lock:
@@ -741,75 +722,83 @@ class TrackerApp(ctk.CTk):
 
     def _tracking_worker(self):
         """
-        Tracking via MoveJog (comando directo, sin cola de movimiento).
-        MoveJog nunca produce -30001/-10000 porque no usa el command queue.
-        Eje X primero, luego Y, proporcional al error en píxeles.
+        Tracking con jog proporcional al error y pausa fija post-ciclo.
+        Lógica por ciclo: jog X (t_x ms) → settle → jog Y (t_y ms) → pause(220ms).
+        t = clip(|error| × ms_per_px, JOG_MS_MIN, JOG_MS_MAX).
+        ms_per_px se ajusta con el slider de sensibilidad.
         """
-        self._log("Worker tracking MoveJog iniciado", "OK")
+        cur_jog    = ""
+        last_log_t = 0.0
 
-        def jog(axis: str, ms: float):
-            with self._cmd_lock:
-                self.dashboard.MoveJog(axis)
-            time.sleep(ms / 1000.0)
-            with self._cmd_lock:
-                self.dashboard.MoveJog("")
+        def set_jog(axis: str):
+            nonlocal cur_jog
+            if axis != cur_jog:
+                with self._cmd_lock:
+                    self.dashboard.MoveJog(axis)
+                cur_jog = axis
+
+        self._log("Worker tracking iniciado", "OK")
 
         while self._tracking:
             with self._track_tgt_lock:
                 pending = self._track_pending
-                self._track_pending = None
 
             if pending is None or not (self.dashboard and self.servos_on):
-                time.sleep(0.04)
+                set_jog("")
+                time.sleep(0.05)
                 continue
 
             err_px_x, err_px_y = pending
             abs_x, abs_y = abs(err_px_x), abs(err_px_y)
 
-            # Leer configuración de ejes desde la UI
             _MAP = {"X+":("X",+1),"X-":("X",-1),"Y+":("Y",+1),"Y-":("Y",-1)}
             x_ax, x_sg = _MAP.get(self._cam_x_map.get(), ("X", -1))
             y_ax, y_sg = _MAP.get(self._cam_y_map.get(), ("Y", -1))
-            gain = int(self._gain_slider.get())
+
+            need_x = abs_x >= DEAD_ZONE_PX
+            need_y = abs_y >= DEAD_ZONE_PX
+
+            if not need_x and not need_y:
+                set_jog("")
+                time.sleep(0.04)
+                continue
+
+            # Tiempo de jog proporcional al error × sensibilidad del slider
+            # slider=5 → ms_per_px = JOG_MS_PER_PX (2.0); slider=10 → 4.0; slider=1 → 0.4
+            ms_per_px = self._gain_slider.get() * (JOG_MS_PER_PX / 5.0)
+            t_x_ms = min(JOG_MS_MAX, max(JOG_MS_MIN, abs_x * ms_per_px)) if need_x else 0
+            t_y_ms = min(JOG_MS_MAX, max(JOG_MS_MIN, abs_y * ms_per_px)) if need_y else 0
 
             try:
-                parts = []
-                dir_x = "+" if (err_px_x * x_sg) > 0 else "-"
-                dir_y = "+" if (err_px_y * y_sg) > 0 else "-"
+                if need_x:
+                    dir_x = "+" if (err_px_x * x_sg) > 0 else "-"
+                    set_jog(f"{x_ax}{dir_x}")
+                    time.sleep(t_x_ms / 1000.0)
 
-                if abs_x >= DEAD_ZONE_PX:
-                    t_ms = max(JOG_MS_MIN, min(JOG_MS_MAX, abs_x * gain))
-                    jog(f"{x_ax}{dir_x}", t_ms)
-                    parts.append(f"{x_ax}{dir_x} {err_px_x:+.0f}px/{t_ms:.0f}ms")
-                    if self._tracking and abs_y >= DEAD_ZONE_PX:
-                        time.sleep(JOG_SETTLE_MS / 1000.0)
+                if need_x and need_y:
+                    set_jog("")
+                    time.sleep(JOG_SETTLE_MS / 1000.0)
 
-                if self._tracking and abs_y >= DEAD_ZONE_PX:
-                    t_ms = max(JOG_MS_MIN, min(JOG_MS_MAX, abs_y * gain))
-                    jog(f"{y_ax}{dir_y}", t_ms)
-                    parts.append(f"{y_ax}{dir_y} {err_px_y:+.0f}px/{t_ms:.0f}ms")
+                if need_y:
+                    dir_y = "+" if (err_px_y * y_sg) > 0 else "-"
+                    set_jog(f"{y_ax}{dir_y}")
+                    time.sleep(t_y_ms / 1000.0)
 
-                if parts:
-                    self._log("  ".join(parts), "OK")
-                    # Esperar que el robot frene antes del próximo ciclo
-                    time.sleep(JOG_CYCLE_MS / 1000.0)
+                set_jog("")
+                time.sleep(JOG_CYCLE_MS / 1000.0)
+
+                if time.time() - last_log_t >= 2.0:
+                    self._log(
+                        f"err({err_px_x:+.0f},{err_px_y:+.0f})px  "
+                        f"jog({int(t_x_ms)}/{int(t_y_ms)}ms)", "OK")
+                    last_log_t = time.time()
 
             except Exception as e:
                 self._log(f"tracking worker: {e}", "ERR")
-                with self._cmd_lock:
-                    try:
-                        self.dashboard.MoveJog("")
-                    except Exception:
-                        pass
-                time.sleep(0.15)
+                set_jog("")
+                time.sleep(0.1)
 
-        # Asegurar que el jog quede parado al finalizar
-        if self.dashboard and self.servos_on:
-            try:
-                with self._cmd_lock:
-                    self.dashboard.MoveJog("")
-            except Exception:
-                pass
+        set_jog("")
         self._log("Worker tracking finalizado", "WARN")
 
     def _test_movement(self):
@@ -1250,9 +1239,9 @@ class TrackerApp(ctk.CTk):
                 m = self._fb['mode']
                 for i, lbl in enumerate(self._jv):
                     lbl.configure(text=f"{j[i]:+7.2f}°")
-                for i, lbl in enumerate(self._cv):
+                for lbl, pi in zip(self._cv, self._cv_indices):
                     lbl.configure(
-                        text=f"{p[i]:+8.1f}mm" if i < 3 else f"{p[i]:+7.1f}°")
+                        text=f"{p[pi]:+8.1f}mm" if pi < 3 else f"{p[pi]:+7.1f}°")
                 for i, lbl in enumerate(self._pose_lbl):
                     lbl.configure(text=f"{p[i]:.1f}")
                 self._cur_pose = list(p)
